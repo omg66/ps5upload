@@ -1,0 +1,134 @@
+# Builds the web UI image the NAS runs: the newest upstream release with our branch merged on top.
+#
+# Checks daily and builds only when there is a new upstream release or a new commit on the branch.
+# The PS5 helper files are the ones upstream published with that release, not rebuilt here.
+# A merge conflict or a failed smoke test fails the run, and nothing is published.
+name: nas-image
+
+on:
+  schedule:
+    - cron: "40 2 * * *"
+  workflow_dispatch:
+  push:
+    branches: [nas]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nas-image
+
+env:
+  UPSTREAM: phantomptr/ps5upload
+  PATCH_BRANCH: save-data-search
+  IMAGE: ghcr.io/omg66/ps5upload-engine-webui
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Check out our branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.PATCH_BRANCH }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Find the newest upstream release
+        id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The latest full release; pre-releases are left out.
+          tag="$(gh api "repos/$UPSTREAM/releases/latest" -q .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected tag '$tag'"; exit 1; }
+          version="${tag#v}"
+          patch="$(git rev-parse HEAD)"
+          image_tag="$version-saves.${patch:0:8}"
+          if docker manifest inspect "$IMAGE:$image_tag" >/dev/null 2>&1; then build=false; else build=true; fi
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "patch=$patch"
+            echo "image_tag=$image_tag"
+            echo "build=$build"
+          } >> "$GITHUB_OUTPUT"
+          echo "$image_tag: build=$build" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Merge our branch onto the release
+        if: steps.v.outputs.build == 'true'
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+          PATCH: ${{ steps.v.outputs.patch }}
+        run: |
+          set -euo pipefail
+          git config user.name nas-image
+          git config user.email nas-image@users.noreply.github.com
+          # Upstream renames the changelog's "Unreleased" at every release: keep both sides' lines.
+          echo 'CHANGELOG.md merge=union' >> .git/info/attributes
+          git fetch -q "https://github.com/$UPSTREAM.git" "refs/tags/$TAG:refs/tags/$TAG"
+          git checkout -q --detach "$TAG"
+          git merge --no-edit "$PATCH"
+          git submodule update --init --recursive --depth 1
+
+      - name: Take the PS5 helper files from the release
+        if: steps.v.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.v.outputs.tag }}
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          set -euo pipefail
+          dir=engine/crates/ps5upload-engine/payload
+          mkdir -p "$dir"
+          gh release download "$TAG" -R "$UPSTREAM" -D "$RUNNER_TEMP/rel" \
+            -p "ps5upload-$VERSION.elf" -p "PS5Upload-Play-FAKE99261-$VERSION.zip"
+          cp -v "$RUNNER_TEMP/rel/ps5upload-$VERSION.elf" "$dir/ps5upload.elf"
+          cp -v "$RUNNER_TEMP/rel/PS5Upload-Play-FAKE99261-$VERSION.zip" "$dir/"
+          cp -v payload/installer/ps5upload-installer.elf "$dir/"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        if: steps.v.outputs.build == 'true'
+
+      - name: Build
+        if: steps.v.outputs.build == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: engine/Dockerfile.webui
+          platforms: linux/amd64
+          load: true
+          provenance: false
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.v.outputs.image_tag }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.v.outputs.image_tag }}
+            org.opencontainers.image.revision=${{ steps.v.outputs.patch }}
+            org.opencontainers.image.licenses=GPL-3.0
+          cache-from: type=gha,scope=nas
+          cache-to: type=gha,scope=nas,mode=min
+
+      - name: Smoke-test the image
+        if: steps.v.outputs.build == 'true'
+        run: scripts/docker-smoke.sh "$IMAGE:${{ steps.v.outputs.image_tag }}" --webui
+
+      # Only now does a token that can publish come in.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: steps.v.outputs.build == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish
+        if: steps.v.outputs.build == 'true'
+        run: |
+          docker push "$IMAGE:${{ steps.v.outputs.image_tag }}"
+          docker push "$IMAGE:latest"
